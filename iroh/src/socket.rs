@@ -1305,6 +1305,15 @@ impl EndpointInner {
             .ok();
     }
 
+    /// Marks the next dial to `remote` as relay-only (or not), see
+    /// [`BeforeConnectOutcome::AcceptRelayOnly`](crate::endpoint::BeforeConnectOutcome::AcceptRelayOnly).
+    pub(crate) async fn set_relay_only_dial(&self, remote: EndpointId, relay_only: bool) {
+        self.actor_sender
+            .send(ActorMessage::RelayOnlyDial(remote, relay_only))
+            .await
+            .ok();
+    }
+
     /// Resolves an [`EndpointAddr`] to an [`EndpointIdMappedAddr`] to connect to via [`EndpointInner::endpoint`].
     ///
     /// This starts a `RemoteStateActor` for the remote if not running already, and then checks
@@ -1383,6 +1392,7 @@ impl EndpointInner {
 enum ActorMessage {
     NetworkChange,
     RelayMapChange,
+    RelayOnlyDial(EndpointId, bool),
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
         EndpointAddr,
@@ -1804,6 +1814,11 @@ impl Actor {
             }
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();
+            }
+            ActorMessage::RelayOnlyDial(remote, relay_only) => {
+                self.remote_map
+                    .set_relay_only_dial(remote, relay_only)
+                    .await;
             }
             ActorMessage::ResolveRemote(addr, tx) => {
                 self.remote_map.resolve_remote(addr, tx).await;

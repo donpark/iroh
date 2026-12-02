@@ -11,6 +11,19 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum BeforeConnectOutcome {
     /// Accept the connect attempt.
     Accept,
+    /// Accept the connect attempt, but connect through the relay only.
+    ///
+    /// No packet is sent from this endpoint's IP addresses to the remote's IP addresses,
+    /// whether they come from the [`EndpointAddr`] or from address lookup, and this endpoint
+    /// does not advertise its own. The connection stays on the relay, whatever
+    /// [`EndpointHooks::after_handshake`] returns, until [`Connection::allow_nat_traversal`]
+    /// lets it holepunch.
+    ///
+    /// The setting is per remote: the latest dial to a remote decides, until a connection to
+    /// it may holepunch.
+    ///
+    /// [`Connection::allow_nat_traversal`]: crate::endpoint::Connection::allow_nat_traversal
+    AcceptRelayOnly,
     /// Reject the connect attempt.
     Reject,
 }
@@ -171,15 +184,19 @@ impl EndpointHooksList {
         remote_addr: &EndpointAddr,
         alpn: &[u8],
     ) -> BeforeConnectOutcome {
+        let mut outcome = BeforeConnectOutcome::Accept;
         for hook in self.inner.iter() {
             match hook.before_connect(remote_addr, alpn).await {
                 BeforeConnectOutcome::Accept => continue,
+                BeforeConnectOutcome::AcceptRelayOnly => {
+                    outcome = BeforeConnectOutcome::AcceptRelayOnly;
+                }
                 reject @ BeforeConnectOutcome::Reject => {
                     return reject;
                 }
             }
         }
-        BeforeConnectOutcome::Accept
+        outcome
     }
 
     pub(super) async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {

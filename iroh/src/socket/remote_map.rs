@@ -308,6 +308,11 @@ impl RemoteMap {
         }
     }
 
+    pub(super) async fn set_relay_only_dial(&mut self, remote_id: EndpointId, relay_only: bool) {
+        self.send_to_actor(remote_id, RemoteStateMessage::RelayOnlyDial(relay_only))
+            .await
+    }
+
     pub(super) async fn resolve_remote(
         &mut self,
         addr: EndpointAddr,
