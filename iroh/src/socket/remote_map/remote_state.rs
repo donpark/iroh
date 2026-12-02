@@ -524,7 +524,7 @@ impl RemoteStateActor {
             .connections
             .iter()
             .filter_map(|(id, state)| state.handle.upgrade().map(|conn| (*id, conn)))
-            .filter(|(_, conn)| conn.side().is_client())
+            .filter(|(_, conn)| conn.side().is_client() && !conn.is_nat_traversal_gated())
             .min_by_key(|(id, _)| *id)
             .map(|(_, conn)| conn)
         else {
@@ -973,6 +973,10 @@ impl State {
                     | Error::ExtensionNotNegotiated => {
                         // Fatal, no need to retry for now
                     }
+                    Error::Gated => {
+                        // Opening the gate emits a nat traversal event, which triggers
+                        // holepunching again.
+                    }
                     Error::Multipath(_) | Error::NotEnoughAddresses => {
                         // Retry in a bit
                         let now = Instant::now();
@@ -1058,6 +1062,12 @@ impl State {
         // Only the client opens paths; the server receives them via
         // QUIC frames and reacts to PathOpened events.
         if conn.side().is_server() {
+            return;
+        }
+        // A gated connection stays on the relay: an IP path would send packets from
+        // our own address to the remote.
+        if conn.is_nat_traversal_gated() && open_4tuple.is_ip() {
+            trace!(%conn_id, ?open_4tuple, "not opening IP path: nat traversal gated");
             return;
         }
         // Already open on this connection; nothing to do.
