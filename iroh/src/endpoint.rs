@@ -248,7 +248,14 @@ impl Builder {
             server_config: tls_config.make_server_config(self.keylog)?,
             client_config: tls_config.make_client_config(self.keylog)?,
             tls_config,
-            transport_config: self.transport_config.clone(),
+            // With hooks installed, connections start gated so that no IP address is
+            // revealed before `after_handshake` has decided (see
+            // `AfterHandshakeOutcome::AcceptRelayOnly`).
+            transport_config: if self.hooks.is_empty() {
+                self.transport_config.clone()
+            } else {
+                self.transport_config.with_nat_traversal_gated()
+            },
             token_key,
             token_store: Arc::new(noq::TokenMemoryCache::default()),
         };
@@ -1145,7 +1152,13 @@ impl Endpoint {
 
         let transport_config = options
             .transport_config
-            .map(|cfg| cfg.to_inner_arc())
+            .map(|cfg| {
+                if self.inner.hooks.is_empty() {
+                    cfg.to_inner_arc()
+                } else {
+                    cfg.with_nat_traversal_gated().to_inner_arc()
+                }
+            })
             .unwrap_or(self.inner.static_config.transport_config.to_inner_arc());
 
         // Start connecting via noq. This will time out after 10 seconds if no reachable
@@ -2596,6 +2609,111 @@ mod tests {
             ConnectionError::ApplicationClosed(ApplicationClose { .. })
         ));
 
+        Ok(())
+    }
+
+    /// A hook returning `AcceptRelayOnly` keeps the server's IP addresses from a stock
+    /// client: no direct path forms (on loopback, where holepunching otherwise succeeds
+    /// within seconds, see `endpoint_two_relay_only_becomes_direct`) until the server calls
+    /// `allow_nat_traversal`, after which it does.
+    #[tokio::test]
+    #[traced_test]
+    async fn endpoint_relay_only_hook_until_allowed() -> Result {
+        use crate::endpoint::{AfterHandshakeOutcome, EndpointHooks};
+
+        #[derive(Debug)]
+        struct RelayOnly;
+        impl EndpointHooks for RelayOnly {
+            fn after_handshake<'a>(
+                &'a self,
+                _conn: &'a Connection,
+            ) -> impl Future<Output = AfterHandshakeOutcome> + Send + 'a {
+                async { AfterHandshakeOutcome::accept_relay_only() }
+            }
+        }
+
+        const OBSERVE: Duration = Duration::from_secs(4);
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        let (addr_tx, addr_rx) = oneshot::channel();
+        let (observed_tx, observed_rx) = oneshot::channel();
+        let server_relay_map = relay_map.clone();
+
+        let server = async move {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1u64);
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(SecretKey::from_bytes(&rng.random()))
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(server_relay_map))
+                .hooks(RelayOnly)
+                .bind()
+                .await?;
+            ep.online().await;
+            let mut addr = ep.addr();
+            addr.addrs.retain(|addr| addr.is_relay());
+            addr_tx.send(addr).unwrap();
+
+            let conn = ep.accept().await.anyerr()?.await.anyerr()?;
+            assert!(conn.is_relay_only());
+            let mut recv = conn.accept_uni().await.anyerr()?;
+            let mut msg = [0u8; 5];
+            recv.read_exact(&mut msg).await.anyerr()?;
+            assert_eq!(&msg, b"hello");
+
+            observed_rx.await.anyerr()?;
+            assert!(
+                conn.paths().iter().all(|path| !path.is_ip()),
+                "server has an IP path while relay-only"
+            );
+            info!("allowing nat traversal");
+            conn.allow_nat_traversal();
+            assert!(!conn.is_relay_only());
+
+            let msg = recv.read_to_end(100).await.anyerr()?;
+            assert_eq!(msg, b"close please");
+            ep.close().await;
+            n0_error::Ok(())
+        }
+        .instrument(info_span!("server"));
+
+        let client = async move {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+            // A stock endpoint: no hooks, holepunches as soon as it can.
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(SecretKey::from_bytes(&rng.random()))
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(relay_map))
+                .bind()
+                .await?;
+            let dst = addr_rx.await.anyerr()?;
+            let conn = ep.connect(dst, TEST_ALPN).await?;
+            let mut send = conn.open_uni().await.anyerr()?;
+            send.write_all(b"hello").await.anyerr()?;
+
+            let mut paths = conn.paths_stream();
+            let early = tokio::time::timeout(OBSERVE, paths.wait_any(|path| path.is_ip())).await;
+            assert!(early.is_err(), "direct path formed while the server was relay-only");
+            info!("no direct path while relay-only");
+            observed_tx.send(()).unwrap();
+
+            tokio::time::timeout(Duration::from_secs(15), paths.wait_any(|path| path.is_ip()))
+                .await
+                .anyerr()?
+                .context("path stream ended")?;
+            info!("direct path after allow_nat_traversal");
+
+            send.write_all(b"close please").await.anyerr()?;
+            send.finish().anyerr()?;
+            let _ = conn.closed().await;
+            ep.close().await;
+            n0_error::Ok(())
+        }
+        .instrument(info_span!("client"));
+
+        let (server, client) = tokio::join!(server, client);
+        server?;
+        client?;
         Ok(())
     }
 
