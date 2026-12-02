@@ -236,7 +236,7 @@ impl IntoFuture for Incoming {
     fn into_future(self) -> Self::IntoFuture {
         IncomingFuture(Box::pin(async move {
             let noq_conn = self.inner.into_future().await?;
-            let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+            let conn = conn_from_noq_conn(noq_conn, &self.ep, false)?.await?;
             Ok(conn)
         }))
     }
@@ -314,9 +314,16 @@ pub enum AuthenticationError {
 /// emitted if the endpoint is closing.
 ///
 /// The returned future is `'static`, so it can be stored without being lifetime-bound on `&ep`.
+///
+/// `relay_only_dial` is set for an outgoing connection that a hook dialed with
+/// [`BeforeConnectOutcome::AcceptRelayOnly`]: it stays relay-only even when the hooks accept
+/// it after the handshake, until [`Connection::allow_nat_traversal`].
+///
+/// [`BeforeConnectOutcome::AcceptRelayOnly`]: crate::endpoint::BeforeConnectOutcome::AcceptRelayOnly
 fn conn_from_noq_conn(
     conn: noq::Connection,
     ep: &Endpoint,
+    relay_only_dial: bool,
 ) -> Result<
     impl Future<Output = Result<Connection, ConnectingError>> + Send + 'static,
     ConnectingError,
@@ -361,8 +368,8 @@ fn conn_from_noq_conn(
                 return Err(e!(ConnectingError::LocallyRejected));
             }
             // Releases the gate the hooks started with; a no-op without hooks.
-            AfterHandshakeOutcome::Accept => conn.allow_nat_traversal(),
-            AfterHandshakeOutcome::AcceptRelayOnly => {
+            AfterHandshakeOutcome::Accept if !relay_only_dial => conn.allow_nat_traversal(),
+            AfterHandshakeOutcome::Accept | AfterHandshakeOutcome::AcceptRelayOnly => {
                 tracing::debug!(remote = %conn.remote_id().fmt_short(), "keeping connection on the relay");
             }
         }
@@ -432,6 +439,10 @@ pub struct Connecting {
     ep: Endpoint,
     /// `Some(remote_id)` if this is an outgoing connection, `None` if this is an incoming conn
     remote_endpoint_id: EndpointId,
+    /// A hook dialed this connection with [`BeforeConnectOutcome::AcceptRelayOnly`].
+    ///
+    /// [`BeforeConnectOutcome::AcceptRelayOnly`]: crate::endpoint::BeforeConnectOutcome::AcceptRelayOnly
+    relay_only: bool,
 }
 
 type RegisterWithSocketFut = BoxFuture<Result<Connection, ConnectingError>>;
@@ -491,11 +502,13 @@ impl Connecting {
         inner: noq::Connecting,
         ep: Endpoint,
         remote_endpoint_id: EndpointId,
+        relay_only: bool,
     ) -> Self {
         Self {
             inner,
             ep,
             remote_endpoint_id,
+            relay_only,
             register_with_socket: None,
         }
     }
@@ -543,7 +556,7 @@ impl Connecting {
                     let noq_conn = noq_conn.clone();
                     async move {
                         let accepted = zrtt_accepted.await;
-                        let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+                        let conn = conn_from_noq_conn(noq_conn, &self.ep, self.relay_only)?.await?;
                         Ok(match accepted {
                             true => ZeroRttStatus::Accepted(conn),
                             false => ZeroRttStatus::Rejected(conn),
@@ -585,7 +598,7 @@ impl Future for Connecting {
                 return fut.poll_unpin(cx).map_err(Into::into);
             } else {
                 let noq_conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-                let fut = conn_from_noq_conn(noq_conn, &self.ep)?;
+                let fut = conn_from_noq_conn(noq_conn, &self.ep, self.relay_only)?;
                 self.register_with_socket = Some(Box::pin(fut.err_into()));
             }
         }
@@ -644,7 +657,7 @@ impl Accepting {
                     .authenticated()
                     .await
                     .map_err(|source| e!(ConnectingError::ConnectionError { source }))?;
-                let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+                let conn = conn_from_noq_conn(noq_conn, &self.ep, false)?.await?;
                 Ok(conn)
             }
         });
@@ -688,7 +701,7 @@ impl Future for Accepting {
                 return fut.poll_unpin(cx).map_err(Into::into);
             } else {
                 let noq_conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-                match conn_from_noq_conn(noq_conn, &self.ep) {
+                match conn_from_noq_conn(noq_conn, &self.ep, false) {
                     Err(err) => return Poll::Ready(Err(err)),
                     Ok(fut) => self.register_with_socket = Some(Box::pin(fut.err_into())),
                 };
