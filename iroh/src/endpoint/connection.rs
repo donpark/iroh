@@ -355,11 +355,16 @@ fn conn_from_noq_conn(
             inner: conn,
         };
 
-        if let AfterHandshakeOutcome::Reject { error_code, reason } =
-            inner.hooks.after_handshake(&conn).await
-        {
-            conn.close(error_code, &reason);
-            return Err(e!(ConnectingError::LocallyRejected));
+        match inner.hooks.after_handshake(&conn).await {
+            AfterHandshakeOutcome::Reject { error_code, reason } => {
+                conn.close(error_code, &reason);
+                return Err(e!(ConnectingError::LocallyRejected));
+            }
+            // Releases the gate the hooks started with; a no-op without hooks.
+            AfterHandshakeOutcome::Accept => conn.allow_nat_traversal(),
+            AfterHandshakeOutcome::AcceptRelayOnly => {
+                tracing::debug!(remote = %conn.remote_id().fmt_short(), "keeping connection on the relay");
+            }
         }
 
         Ok(conn)
@@ -1182,6 +1187,20 @@ impl Connection<HandshakeCompleted> {
     /// [`PublicKey`]: iroh_base::PublicKey
     pub fn remote_id(&self) -> EndpointId {
         self.data.info.endpoint_id
+    }
+
+    /// Lets a relay-only connection holepunch.
+    ///
+    /// Undoes [`AfterHandshakeOutcome::AcceptRelayOnly`]: this endpoint advertises its IP
+    /// addresses to the remote and may open direct paths. Does nothing if the connection
+    /// already may.
+    pub fn allow_nat_traversal(&self) {
+        self.inner.open_nat_traversal_gate();
+    }
+
+    /// Whether this connection is kept on the relay, see [`Self::allow_nat_traversal`].
+    pub fn is_relay_only(&self) -> bool {
+        self.inner.is_nat_traversal_gated()
     }
 
     /// Returns the currently open network paths for this connection.

@@ -20,6 +20,17 @@ pub enum BeforeConnectOutcome {
 pub enum AfterHandshakeOutcome {
     /// Accept the connection.
     Accept,
+    /// Accept the connection, but keep it on the relay.
+    ///
+    /// The remote learns none of this endpoint's IP addresses and no direct path is
+    /// opened. Call [`Connection::allow_nat_traversal`] later to let the connection
+    /// holepunch, e.g. once the application trusts the remote.
+    ///
+    /// When any hook is installed, connections start with nat traversal gated until the
+    /// hooks have run, so nothing is revealed before this decision.
+    ///
+    /// [`Connection::allow_nat_traversal`]: crate::endpoint::Connection::allow_nat_traversal
+    AcceptRelayOnly,
     /// Reject and close the connection.
     ///
     /// See [`Connection::close`] for details on `error_code` and `reason`.
@@ -37,6 +48,11 @@ impl AfterHandshakeOutcome {
     /// Returns [`Self::Accept`].
     pub fn accept() -> Self {
         Self::Accept
+    }
+
+    /// Returns [`Self::AcceptRelayOnly`].
+    pub fn accept_relay_only() -> Self {
+        Self::AcceptRelayOnly
     }
 
     /// Returns [`Self::Reject`].
@@ -145,6 +161,11 @@ impl EndpointHooksList {
         self.inner.push(hook);
     }
 
+    /// Whether no hooks are installed.
+    pub(super) fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
     pub(super) async fn before_connect(
         &self,
         remote_addr: &EndpointAddr,
@@ -162,14 +183,20 @@ impl EndpointHooksList {
     }
 
     pub(super) async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
+        let mut outcome = AfterHandshakeOutcome::Accept;
         for hook in self.inner.iter() {
             match hook.after_handshake(conn).await {
                 AfterHandshakeOutcome::Accept => continue,
+                AfterHandshakeOutcome::AcceptRelayOnly => {
+                    // Any hook can keep the connection on the relay; later hooks still run
+                    // and may reject it.
+                    outcome = AfterHandshakeOutcome::AcceptRelayOnly;
+                }
                 reject @ AfterHandshakeOutcome::Reject { .. } => {
                     return reject;
                 }
             }
         }
-        AfterHandshakeOutcome::Accept
+        outcome
     }
 }
