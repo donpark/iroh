@@ -147,6 +147,13 @@ impl QuicTransportConfig {
     pub(crate) fn to_inner_arc(&self) -> Arc<noq::TransportConfig> {
         self.0.clone()
     }
+
+    /// This config with nat traversal gated, see [`noq::TransportConfig::nat_traversal_gated`].
+    pub(crate) fn with_nat_traversal_gated(&self) -> Self {
+        let mut cfg = (*self.0).clone();
+        cfg.nat_traversal_gated(true);
+        Self(Arc::new(cfg))
+    }
 }
 
 impl QuicTransportConfigBuilder {
