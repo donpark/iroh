@@ -1181,20 +1181,34 @@ impl Endpoint {
             return Err(e!(ConnectWithOptsError::EndpointClosed));
         }
 
-        let endpoint_addr: EndpointAddr = endpoint_addr.into();
+        let mut endpoint_addr: EndpointAddr = endpoint_addr.into();
         let endpoint_id = endpoint_addr.id;
 
         Span::current().record("remote", tracing::field::display(endpoint_id.fmt_short()));
 
-        if let BeforeConnectOutcome::Reject =
-            self.inner.hooks.before_connect(&endpoint_addr, alpn).await
-        {
-            return Err(e!(ConnectWithOptsError::LocallyRejected));
-        }
+        let relay_only = match self.inner.hooks.before_connect(&endpoint_addr, alpn).await {
+            BeforeConnectOutcome::Reject => {
+                return Err(e!(ConnectWithOptsError::LocallyRejected));
+            }
+            BeforeConnectOutcome::Accept => false,
+            BeforeConnectOutcome::AcceptRelayOnly => true,
+        };
 
         // Connecting to ourselves is not supported.
         ensure!(endpoint_id != self.id(), ConnectWithOptsError::SelfConnect);
         ensure!(!alpn.is_empty(), ConnectWithOptsError::InvalidAlpn);
+
+        if relay_only {
+            endpoint_addr.addrs.retain(|addr| addr.is_relay());
+        }
+        // Without hooks a dial can never be relay-only, so there is nothing to reset.
+        // The flag is per remote: the latest dial to a remote decides until a connection
+        // to it may holepunch.
+        if !self.inner.hooks.is_empty() {
+            self.inner
+                .set_relay_only_dial(endpoint_id, relay_only)
+                .await;
+        }
 
         event!(
             target: "iroh::_events::conn::connecting",
@@ -1239,7 +1253,12 @@ impl Endpoint {
                 .noq_endpoint()
                 .connect_with(client_config, dest_addr, server_name)?;
 
-        Ok(Connecting::new(connect, self.clone(), endpoint_id))
+        Ok(Connecting::new(
+            connect,
+            self.clone(),
+            endpoint_id,
+            relay_only,
+        ))
     }
 
     /// Accepts an incoming connection on the endpoint.
@@ -2707,11 +2726,8 @@ mod tests {
         #[derive(Debug)]
         struct RelayOnly;
         impl EndpointHooks for RelayOnly {
-            fn after_handshake<'a>(
-                &'a self,
-                _conn: &'a Connection,
-            ) -> impl Future<Output = AfterHandshakeOutcome> + Send + 'a {
-                async { AfterHandshakeOutcome::accept_relay_only() }
+            async fn after_handshake(&self, _conn: &Connection) -> AfterHandshakeOutcome {
+                AfterHandshakeOutcome::accept_relay_only()
             }
         }
 
@@ -2776,10 +2792,122 @@ mod tests {
 
             let mut paths = conn.paths_stream();
             let early = tokio::time::timeout(OBSERVE, paths.wait_any(|path| path.is_ip())).await;
-            assert!(early.is_err(), "direct path formed while the server was relay-only");
+            assert!(
+                early.is_err(),
+                "direct path formed while the server was relay-only"
+            );
             info!("no direct path while relay-only");
             observed_tx.send(()).unwrap();
 
+            tokio::time::timeout(Duration::from_secs(15), paths.wait_any(|path| path.is_ip()))
+                .await
+                .anyerr()?
+                .context("path stream ended")?;
+            info!("direct path after allow_nat_traversal");
+
+            send.write_all(b"close please").await.anyerr()?;
+            send.finish().anyerr()?;
+            let _ = conn.closed().await;
+            ep.close().await;
+            n0_error::Ok(())
+        }
+        .instrument(info_span!("client"));
+
+        let (server, client) = tokio::join!(server, client);
+        server?;
+        client?;
+        Ok(())
+    }
+
+    /// A `before_connect` hook returning `AcceptRelayOnly` keeps the dialer's packets off the
+    /// remote's IP addresses, even when the dial address carries them, and keeps the dialer's
+    /// own addresses from a stock server (its `after_handshake` accepts, which must not lift
+    /// it). A direct path forms only after the client calls `allow_nat_traversal`.
+    #[tokio::test]
+    #[traced_test]
+    async fn endpoint_relay_only_dial_until_allowed() -> Result {
+        use crate::endpoint::{BeforeConnectOutcome, EndpointHooks};
+
+        #[derive(Debug)]
+        struct RelayOnlyDial;
+        impl EndpointHooks for RelayOnlyDial {
+            async fn before_connect(
+                &self,
+                _remote_addr: &EndpointAddr,
+                _alpn: &[u8],
+            ) -> BeforeConnectOutcome {
+                BeforeConnectOutcome::AcceptRelayOnly
+            }
+        }
+
+        const OBSERVE: Duration = Duration::from_secs(4);
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        let (addr_tx, addr_rx) = oneshot::channel();
+        let (observed_tx, observed_rx) = oneshot::channel();
+        let server_relay_map = relay_map.clone();
+
+        let server = async move {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1u64);
+            // A stock endpoint that hands out its IP addresses.
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(SecretKey::from_bytes(&rng.random()))
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(server_relay_map))
+                .bind()
+                .await?;
+            ep.online().await;
+            let addr = ep.addr();
+            assert!(
+                addr.ip_addrs().next().is_some(),
+                "server has no IP addresses"
+            );
+            addr_tx.send(addr).unwrap();
+
+            let conn = ep.accept().await.anyerr()?.await.anyerr()?;
+            let mut recv = conn.accept_uni().await.anyerr()?;
+            let mut msg = [0u8; 5];
+            recv.read_exact(&mut msg).await.anyerr()?;
+            assert_eq!(&msg, b"hello");
+
+            observed_rx.await.anyerr()?;
+            assert!(
+                conn.paths().iter().all(|path| !path.is_ip()),
+                "server has an IP path to a relay-only dialer"
+            );
+
+            let msg = recv.read_to_end(100).await.anyerr()?;
+            assert_eq!(msg, b"close please");
+            ep.close().await;
+            n0_error::Ok(())
+        }
+        .instrument(info_span!("server"));
+
+        let client = async move {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(SecretKey::from_bytes(&rng.random()))
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(relay_map))
+                .hooks(RelayOnlyDial)
+                .bind()
+                .await?;
+            let dst = addr_rx.await.anyerr()?;
+            let conn = ep.connect(dst, TEST_ALPN).await?;
+            assert!(conn.is_relay_only());
+            let mut send = conn.open_uni().await.anyerr()?;
+            send.write_all(b"hello").await.anyerr()?;
+
+            let mut paths = conn.paths_stream();
+            let early = tokio::time::timeout(OBSERVE, paths.wait_any(|path| path.is_ip())).await;
+            assert!(early.is_err(), "direct path formed on a relay-only dial");
+            info!("no direct path while relay-only");
+            observed_tx.send(()).unwrap();
+
+            info!("allowing nat traversal");
+            conn.allow_nat_traversal();
+            assert!(!conn.is_relay_only());
             tokio::time::timeout(Duration::from_secs(15), paths.wait_any(|path| path.is_ip()))
                 .await
                 .anyerr()?

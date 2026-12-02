@@ -172,6 +172,17 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+
+    // Internal state - relay-only
+    //
+    /// The last dial asked for relay-only, see `BeforeConnectOutcome::AcceptRelayOnly`.
+    ///
+    /// Cleared once any connection to the remote may holepunch.
+    relay_only_dial: bool,
+    /// Send datagrams to relay paths only: a relay-only dial is pending, or every connection
+    /// to the remote has nat traversal gated. Kept up to date by
+    /// [`RemoteStateActor::update_relay_only`].
+    relay_only: bool,
 }
 
 impl RemoteStateActor {
@@ -203,6 +214,8 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                relay_only_dial: false,
+                relay_only: false,
             },
         }
     }
@@ -287,6 +300,8 @@ impl RemoteStateActor {
                 }
                 Some((id, evt)) = self.state.addr_events.next() => {
                     trace!(?id, ?evt, "remote addrs updated, triggering holepunching");
+                    // A nat traversal gate may have opened.
+                    self.update_relay_only();
                     self.trigger_holepunching();
                 }
                 Some((conn_id, closed)) = self.state.connections_close.next(), if !self.state.connections_close.is_empty() => {
@@ -363,6 +378,10 @@ impl RemoteStateActor {
             }
             RemoteStateMessage::AddConnection(handle, tx) => {
                 self.handle_msg_add_connection(handle, tx);
+            }
+            RemoteStateMessage::RelayOnlyDial(relay_only) => {
+                self.state.relay_only_dial = relay_only;
+                self.update_relay_only();
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 self.state.handle_msg_resolve_remote(addrs, tx);
@@ -446,9 +465,31 @@ impl RemoteStateActor {
                 }
             }
         }
+        self.update_relay_only();
         self.trigger_holepunching();
         self.select_path();
         tx.send(path_state_receiver).ok();
+    }
+
+    /// Recomputes [`State::relay_only`] from the dial flag and the connections' gates.
+    fn update_relay_only(&mut self) {
+        let mut any_open = false;
+        let mut any_gated = false;
+        for conn in self.connections.values().filter_map(|c| c.handle.upgrade()) {
+            if conn.is_nat_traversal_gated() {
+                any_gated = true;
+            } else {
+                any_open = true;
+            }
+        }
+        if any_open {
+            self.state.relay_only_dial = false;
+        }
+        let relay_only = self.state.relay_only_dial || (any_gated && !any_open);
+        if relay_only != self.state.relay_only {
+            debug!(relay_only, "relay-only sending changed");
+            self.state.relay_only = relay_only;
+        }
     }
 
     /// Handles [`RemoteStateMessage::NetworkChange`].
@@ -485,6 +526,7 @@ impl RemoteStateActor {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
         }
+        self.update_relay_only();
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
@@ -844,6 +886,11 @@ impl State {
             targets
         };
 
+        let mut targets = targets;
+        if self.relay_only {
+            // Never send from our IP addresses to the remote's while relay-only.
+            targets.retain(|target: &mut transports::FourTuple| target.is_relay());
+        }
         if targets.is_empty() {
             return;
         }
@@ -1211,6 +1258,8 @@ pub(crate) enum RemoteStateMessage {
     /// The actor will actively manage paths on the connection and start holepunching as needed.
     #[debug("AddConnection({})", _0.stable_id())]
     AddConnection(noq::Connection, oneshot::Sender<PathStateReceiver>),
+    /// Marks dials to this remote as relay-only or not, see [`State::relay_only_dial`].
+    RelayOnlyDial(bool),
     /// Asks if there is any possible path that could be used.
     ///
     /// This adds the provided transport addresses to the list of potential paths for this
