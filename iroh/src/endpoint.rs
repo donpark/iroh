@@ -141,6 +141,7 @@ pub struct Builder {
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
     min_relay_protocol_version: crate::RelayProtocolVersion,
+    relay_map_only: bool,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
@@ -210,6 +211,7 @@ impl Builder {
             proxy_url: None,
             ca_tls_config: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_map_only: false,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
@@ -283,6 +285,7 @@ impl Builder {
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
             min_relay_protocol_version: self.min_relay_protocol_version,
+            relay_map_only: self.relay_map_only,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -619,6 +622,21 @@ impl Builder {
     /// ```
     pub fn min_relay_protocol_version(mut self, version: crate::RelayProtocolVersion) -> Self {
         self.min_relay_protocol_version = version;
+        self
+    }
+
+    /// Sends only through relays in this endpoint's relay map.
+    ///
+    /// By default an endpoint sends through whatever relay a remote's address
+    /// names, connecting to it if needed, even when that relay is not in the
+    /// map set with [`Builder::relay_mode`]. With this set, datagrams for a
+    /// relay outside the map are not sent, so the endpoint never connects to
+    /// it; a remote homed there is reachable only through a relay in the map
+    /// or a direct path.
+    ///
+    /// Defaults to `false`.
+    pub fn relay_map_only(mut self, only: bool) -> Self {
+        self.relay_map_only = only;
         self
     }
 
@@ -2894,6 +2912,70 @@ mod tests {
         let (server, client) = tokio::join!(server, client);
         server?;
         client?;
+        Ok(())
+    }
+
+    /// A remote homed on a relay outside our map is reachable through that
+    /// relay by default, and not at all with [`Builder::relay_map_only`].
+    #[tokio::test]
+    #[traced_test]
+    async fn relay_map_only_never_sends_through_other_relays() -> Result {
+        let (map_a, _url_a, _guard_a) = run_relay_server().await?;
+        let (map_b, _url_b, _guard_b) = run_relay_server().await?;
+
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .relay_mode(RelayMode::Custom(map_b))
+            .clear_ip_transports()
+            .bind()
+            .await?;
+        server.online().await;
+        let server_addr = server.addr();
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        conn.closed().await;
+                    }
+                }
+            }
+        });
+
+        let client = |only: bool| {
+            Endpoint::builder(presets::Minimal)
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(map_a.clone()))
+                .relay_map_only(only)
+                .clear_ip_transports()
+                .bind()
+        };
+
+        let open = client(false).await?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            open.connect(server_addr.clone(), TEST_ALPN),
+        )
+        .await
+        .anyerr()??;
+        conn.close(0u32.into(), b"done");
+        open.close().await;
+
+        let closed = client(true).await?;
+        let refused = tokio::time::timeout(
+            Duration::from_secs(3),
+            closed.connect(server_addr, TEST_ALPN),
+        )
+        .await;
+        assert!(
+            !matches!(refused, Ok(Ok(_))),
+            "connected through a relay outside the map"
+        );
+        closed.close().await;
+
+        accept.abort();
+        server.close().await;
         Ok(())
     }
 
