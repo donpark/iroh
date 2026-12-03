@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info_span, warn};
 
 use super::{RecvInfo, Transmit};
-use crate::endpoint::RelayStatus;
+use crate::{RelayMap, endpoint::RelayStatus};
 
 mod actor;
 
@@ -53,7 +53,10 @@ impl std::fmt::Display for RelayTransport {
 
 impl RelayTransport {
     pub(crate) fn new(config: RelayActorConfig, cancel_token: CancellationToken) -> Self {
-        let (relay_datagram_send_tx, relay_datagram_send_rx) = RelaySender::channel(256);
+        let (mut relay_datagram_send_tx, relay_datagram_send_rx) = RelaySender::channel(256);
+        if config.relay_map_only {
+            relay_datagram_send_tx.allowed = Some(config.relay_map.clone());
+        }
 
         let (relay_datagram_recv_tx, relay_datagram_recv_rx) = mpsc::channel(512);
 
@@ -299,6 +302,10 @@ pub(crate) struct RelaySender {
     space: Arc<Notify>,
     /// Registration for a wakeup once the full queue frees a slot.
     waiting: Option<Pin<Box<OwnedNotified>>>,
+    /// The only relays datagrams may go through, when
+    /// [`crate::endpoint::Builder::relay_map_only`] is set. `None` allows any
+    /// relay, including a remote's home relay outside our map.
+    allowed: Option<RelayMap>,
 }
 
 impl Clone for RelaySender {
@@ -307,6 +314,7 @@ impl Clone for RelaySender {
             sender: self.sender.clone(),
             space: self.space.clone(),
             waiting: None,
+            allowed: self.allowed.clone(),
         }
     }
 }
@@ -320,12 +328,13 @@ impl RelaySender {
             sender,
             space: space.clone(),
             waiting: None,
+            allowed: None,
         };
         (sender, RelaySendReceiver { receiver, space })
     }
 
-    pub(super) fn is_valid_send_addr(&self, _url: &RelayUrl, _endpoint_id: &EndpointId) -> bool {
-        true
+    pub(super) fn is_valid_send_addr(&self, url: &RelayUrl, _endpoint_id: &EndpointId) -> bool {
+        self.allowed.as_ref().is_none_or(|map| map.contains(url))
     }
 
     pub(super) fn poll_send(
@@ -495,6 +504,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            relay_map_only: false,
         };
         let mut transport = RelayTransport::new(config, CancellationToken::new());
         let (sender, receiver) = mpsc::channel(16);

@@ -183,6 +183,9 @@ pub(crate) struct Options {
     /// Minimum relay protocol version allowed during negotiation for all relay connections.
     pub(crate) min_relay_protocol_version: crate::RelayProtocolVersion,
 
+    /// Send only through relays in the relay map.
+    pub(crate) relay_map_only: bool,
+
     /// TLS configuration for HTTPS and non-iroh-QUIC connections.
     pub(crate) tls_config: rustls::ClientConfig,
 
@@ -885,6 +888,7 @@ impl EndpointInner {
             dns_resolver,
             proxy_url,
             min_relay_protocol_version,
+            relay_map_only,
             server_config,
             tls_config,
             metrics,
@@ -934,6 +938,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
             relay_map: relay_map.clone(),
+            relay_map_only,
         };
 
         let shutdown_state = ShutdownState::default();
@@ -2219,6 +2224,7 @@ mod tests {
             secret_key,
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_map_only: false,
             dns_resolver: DnsResolver::new(),
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2639,6 +2645,7 @@ mod tests {
             dns_resolver,
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_map_only: false,
             server_config,
             tls_config: CaTlsConfig::default()
                 .client_config(crypto_provider.clone())

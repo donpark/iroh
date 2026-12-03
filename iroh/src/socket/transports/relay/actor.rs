@@ -1000,6 +1000,9 @@ pub(crate) struct Config {
     /// Per-relay configuration. Consulted when starting a connection to
     /// look up the auth token and any future per-relay options.
     pub relay_map: RelayMap,
+    /// Send only through relays in [`Self::relay_map`]
+    /// ([`crate::endpoint::Builder::relay_map_only`]).
+    pub relay_map_only: bool,
 }
 
 /// Connection state of the home relay.
@@ -1615,6 +1618,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            relay_map_only: false,
         };
         let mut actor =
             RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
@@ -1643,6 +1647,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            relay_map_only: false,
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
         };
         let mut actor =
@@ -1835,6 +1840,7 @@ mod tests {
                 .expect("infallible"),
             metrics,
             relay_map: RelayMap::empty(),
+            relay_map_only: false,
         };
         let actor = RelayActor::new(config, datagram_recv_tx, CancellationToken::new());
         let (msg_tx, msg_rx) = mpsc::channel(128);
