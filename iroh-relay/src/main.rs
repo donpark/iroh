@@ -569,6 +569,23 @@ struct TlsConfig {
     /// Default is `false`.
     #[serde(default = "cfg_defaults::tls_config::dangerous_http_only")]
     dangerous_http_only: bool,
+    /// Which key exchange the relay's TLS (HTTPS and QUIC address discovery) accepts.
+    ///
+    /// Possible options: 'prefer-hybrid' (default), 'require-hybrid'.
+    #[serde(default)]
+    key_exchange: KeyExchange,
+}
+
+/// Which key exchange the relay's TLS accepts (`[tls] key_exchange`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum KeyExchange {
+    /// Hybrid post-quantum X25519MLKEM768 first; the classical groups remain for clients
+    /// without ML-KEM. Classical only (`ring`) in builds without `tls-aws-lc-rs`.
+    #[default]
+    PreferHybrid,
+    /// X25519MLKEM768 only: clients without ML-KEM cannot connect. Needs `tls-aws-lc-rs`.
+    RequireHybrid,
 }
 
 impl TlsConfig {
@@ -689,7 +706,7 @@ async fn main() -> Result<()> {
     // This helps when both the tls-ring and tls-aws-lc-rs features are enabled,
     // otherwise some crypto operations would panic because rustls can't determine
     // a default provider.
-    crypto_provider()
+    crypto_provider(KeyExchange::PreferHybrid)?
         .install_default()
         .expect("failed to set default crypto provider");
 
@@ -727,36 +744,46 @@ async fn main() -> Result<()> {
 
 /// The crypto provider for the relay's TLS (HTTPS and QUIC address discovery).
 ///
-/// With `tls-aws-lc-rs`: aws-lc-rs with key exchange groups in preference order, hybrid
-/// X25519MLKEM768 first; X25519 and the NIST curves remain for clients without ML-KEM. TLS 1.3
-/// signs the transcript, so the fallback cannot be forced. Never a standalone ML-KEM group: the
-/// X25519 half is what still protects the session if ML-KEM breaks.
+/// With `tls-aws-lc-rs`: aws-lc-rs. [`KeyExchange::PreferHybrid`] offers key exchange groups
+/// in preference order, hybrid X25519MLKEM768 first; X25519 and the NIST curves remain for
+/// clients without ML-KEM. TLS 1.3 signs the transcript, so the fallback cannot be forced.
+/// [`KeyExchange::RequireHybrid`] offers X25519MLKEM768 alone. Never a standalone ML-KEM group:
+/// the X25519 half is what still protects the session if ML-KEM breaks.
 #[cfg(feature = "tls-aws-lc-rs")]
-fn crypto_provider() -> rustls::crypto::CryptoProvider {
+fn crypto_provider(key_exchange: KeyExchange) -> Result<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{
         self,
         kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768},
     };
-    rustls::crypto::CryptoProvider {
-        kx_groups: vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+    let kx_groups = match key_exchange {
+        KeyExchange::PreferHybrid => vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+        KeyExchange::RequireHybrid => vec![X25519MLKEM768],
+    };
+    Ok(rustls::crypto::CryptoProvider {
+        kx_groups,
         ..aws_lc_rs::default_provider()
-    }
+    })
 }
 
 /// The crypto provider for the relay's TLS (HTTPS and QUIC address discovery).
 ///
-/// Without `tls-aws-lc-rs`: `ring`, which has no ML-KEM, so key exchange is classical only.
-/// `ring` is enabled by the `tls-ring` feature, which is included in the `server` feature.
+/// Without `tls-aws-lc-rs`: `ring`, which has no ML-KEM, so key exchange is classical only and
+/// [`KeyExchange::RequireHybrid`] is an error. `ring` is enabled by the `tls-ring` feature,
+/// which is included in the `server` feature.
 #[cfg(not(feature = "tls-aws-lc-rs"))]
-fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+fn crypto_provider(key_exchange: KeyExchange) -> Result<rustls::crypto::CryptoProvider> {
+    if key_exchange == KeyExchange::RequireHybrid {
+        bail_any!("key_exchange = \"require-hybrid\" needs the tls-aws-lc-rs feature");
+    }
+    Ok(rustls::crypto::ring::default_provider())
 }
 
 async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("protocols supported by the crypto provider")
-        .with_no_client_auth();
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider(tls.key_exchange)?))
+            .with_safe_default_protocol_versions()
+            .expect("protocols supported by the crypto provider")
+            .with_no_client_auth();
     let cert_config = match tls.cert_mode {
         CertMode::Manual => {
             let cert_path = tls.cert_path();
@@ -1192,37 +1219,91 @@ mod tests {
         use super::*;
 
         #[test]
-        fn provider_prefers_hybrid_and_never_offers_standalone_ml_kem() {
-            let groups: Vec<_> = crypto_provider()
-                .kx_groups
-                .iter()
-                .map(|g| g.name())
-                .collect();
-            assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
-            assert!(groups.contains(&NamedGroup::X25519));
+        fn provider_prefers_hybrid_and_never_offers_standalone_ml_kem() -> Result {
+            let groups = |key_exchange| -> Result<Vec<NamedGroup>> {
+                Ok(crypto_provider(key_exchange)?
+                    .kx_groups
+                    .iter()
+                    .map(|g| g.name())
+                    .collect())
+            };
+            let prefer = groups(KeyExchange::PreferHybrid)?;
+            assert_eq!(prefer.first(), Some(&NamedGroup::X25519MLKEM768));
+            assert!(prefer.contains(&NamedGroup::X25519));
+            let require = groups(KeyExchange::RequireHybrid)?;
+            assert_eq!(require, [NamedGroup::X25519MLKEM768]);
             for standalone in [
                 NamedGroup::MLKEM512,
                 NamedGroup::MLKEM768,
                 NamedGroup::MLKEM1024,
             ] {
                 assert!(
-                    !groups.contains(&standalone),
+                    !prefer.contains(&standalone) && !require.contains(&standalone),
                     "{standalone:?} has no ECC half"
                 );
             }
+            Ok(())
+        }
+
+        #[test]
+        fn key_exchange_defaults_to_prefer_hybrid() -> Result {
+            let tls = |extra: &str| -> Result<KeyExchange> {
+                let config = Config::from_str(&format!("[tls]\ncert_mode = \"Manual\"\n{extra}"))?;
+                Ok(config.tls.unwrap().key_exchange)
+            };
+            assert_eq!(tls("")?, KeyExchange::PreferHybrid);
+            assert_eq!(
+                tls("key_exchange = \"prefer-hybrid\"")?,
+                KeyExchange::PreferHybrid
+            );
+            assert_eq!(
+                tls("key_exchange = \"require-hybrid\"")?,
+                KeyExchange::RequireHybrid
+            );
+            assert!(tls("key_exchange = \"x25519\"").is_err());
+            Ok(())
         }
 
         /// The server config the relay builds from its TLS config negotiates X25519MLKEM768
         /// with a client that offers it, and X25519 with a client that offers only X25519.
         #[tokio::test]
         async fn relay_tls_negotiates_hybrid_and_falls_back_to_x25519() -> Result {
+            let (server_config, root) = server_config("").await?;
+            let hybrid = handshake(&server_config, vec![X25519MLKEM768, X25519], &root);
+            assert_eq!(hybrid.unwrap(), NamedGroup::X25519MLKEM768);
+            let classical = handshake(&server_config, vec![X25519], &root);
+            assert_eq!(classical.unwrap(), NamedGroup::X25519);
+            Ok(())
+        }
+
+        /// With `key_exchange = "require-hybrid"` the relay's TLS negotiates X25519MLKEM768
+        /// and refuses a client that offers only X25519.
+        #[tokio::test]
+        async fn relay_tls_requiring_hybrid_refuses_x25519_only_clients() -> Result {
+            let (server_config, root) =
+                server_config("key_exchange = \"require-hybrid\"\n").await?;
+            let hybrid = handshake(&server_config, vec![X25519MLKEM768, X25519], &root);
+            assert_eq!(hybrid.unwrap(), NamedGroup::X25519MLKEM768);
+            let classical = handshake(&server_config, vec![X25519], &root);
+            assert!(classical.is_err(), "negotiated {classical:?}");
+            Ok(())
+        }
+
+        /// The server config `load_cert_config` builds from a manual-cert `[tls]` section
+        /// with `extra` lines, and the self-signed root it trusts.
+        async fn server_config(
+            extra: &str,
+        ) -> Result<(Arc<rustls::ServerConfig>, CertificateDer<'static>)> {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-            let dir = std::env::temp_dir().join(format!("iroh-relay-pq-{}", std::process::id()));
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("iroh-relay-pq-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
             std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
             let config = Config::from_str(&format!(
-                "[tls]\ncert_mode = \"Manual\"\ncert_dir = {:?}\nmanual_cert_path = {:?}\nmanual_key_path = {:?}\n",
+                "[tls]\ncert_mode = \"Manual\"\ncert_dir = {:?}\nmanual_cert_path = {:?}\nmanual_key_path = {:?}\n{extra}",
                 dir,
                 dir.join("cert.pem"),
                 dir.join("key.pem"),
@@ -1232,22 +1313,16 @@ mod tests {
             let relay::CertConfig::Manual { server_config } = cert_config? else {
                 panic!("manual cert mode builds a manual cert config");
             };
-            let server_config = Arc::new(server_config);
-            let root = cert.cert.der().clone();
-
-            let hybrid = handshake(&server_config, vec![X25519MLKEM768, X25519], &root);
-            assert_eq!(hybrid, NamedGroup::X25519MLKEM768);
-            let classical = handshake(&server_config, vec![X25519], &root);
-            assert_eq!(classical, NamedGroup::X25519);
-            Ok(())
+            Ok((Arc::new(server_config), cert.cert.der().clone()))
         }
 
-        /// Runs a TLS 1.3 handshake in memory and returns the negotiated key exchange group.
+        /// Runs a TLS 1.3 handshake in memory and returns the negotiated key exchange group,
+        /// or the error that ended it.
         fn handshake(
             server_config: &Arc<rustls::ServerConfig>,
             client_groups: Vec<&'static dyn SupportedKxGroup>,
             root: &CertificateDer<'static>,
-        ) -> NamedGroup {
+        ) -> Result<NamedGroup, rustls::Error> {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(root.clone()).unwrap();
             let provider = rustls::crypto::CryptoProvider {
@@ -1270,16 +1345,19 @@ mod tests {
                 rustls::ServerConnection::new(server_config.clone()).unwrap(),
             );
             while client.is_handshaking() || server.is_handshaking() {
-                transfer(&mut client, &mut server);
-                transfer(&mut server, &mut client);
+                transfer(&mut client, &mut server)?;
+                transfer(&mut server, &mut client)?;
             }
-            client
+            Ok(client
                 .negotiated_key_exchange_group()
                 .expect("handshake done")
-                .name()
+                .name())
         }
 
-        fn transfer(from: &mut rustls::Connection, to: &mut rustls::Connection) {
+        fn transfer(
+            from: &mut rustls::Connection,
+            to: &mut rustls::Connection,
+        ) -> Result<(), rustls::Error> {
             let mut buf = Vec::new();
             while from.wants_write() {
                 from.write_tls(&mut buf).unwrap();
@@ -1287,8 +1365,9 @@ mod tests {
             let mut rd = &buf[..];
             while !rd.is_empty() {
                 to.read_tls(&mut rd).unwrap();
-                to.process_new_packets().unwrap();
+                to.process_new_packets()?;
             }
+            Ok(())
         }
     }
 }
