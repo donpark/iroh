@@ -685,13 +685,11 @@ async fn main() -> Result<()> {
         .with(EnvFilter::from_default_env())
         .init();
 
-    // Install `ring` as default crypto provider for rustls.
+    // Install the relay's provider (see `crypto_provider`) as the default for rustls.
     // This helps when both the tls-ring and tls-aws-lc-rs features are enabled,
     // otherwise some crypto operations would panic because rustls can't determine
     // a default provider.
-    // `ring` is enabled by the `tls-ring` feature, which is included in the `server` feature,
-    // which is required for the main.rs binary. Therefore, this does not need any feature flags.
-    rustls::crypto::ring::default_provider()
+    crypto_provider()
         .install_default()
         .expect("failed to set default crypto provider");
 
@@ -727,13 +725,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The crypto provider for the relay's TLS (HTTPS and QUIC address discovery).
+///
+/// With `tls-aws-lc-rs`: aws-lc-rs with key exchange groups in preference order, hybrid
+/// X25519MLKEM768 first; X25519 and the NIST curves remain for clients without ML-KEM. TLS 1.3
+/// signs the transcript, so the fallback cannot be forced. Never a standalone ML-KEM group: the
+/// X25519 half is what still protects the session if ML-KEM breaks.
+#[cfg(feature = "tls-aws-lc-rs")]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{
+        self,
+        kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768},
+    };
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// The crypto provider for the relay's TLS (HTTPS and QUIC address discovery).
+///
+/// Without `tls-aws-lc-rs`: `ring`, which has no ML-KEM, so key exchange is classical only.
+/// `ring` is enabled by the `tls-ring` feature, which is included in the `server` feature.
+#[cfg(not(feature = "tls-aws-lc-rs"))]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
-    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocols supported by ring")
-    .with_no_client_auth();
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("protocols supported by the crypto provider")
+        .with_no_client_auth();
     let cert_config = match tls.cert_mode {
         CertMode::Manual => {
             let cert_path = tls.cert_path();
@@ -1154,5 +1177,118 @@ mod tests {
         assert!(relay_config.relay.is_some());
 
         Ok(())
+    }
+
+    #[cfg(feature = "tls-aws-lc-rs")]
+    mod post_quantum {
+        use rustls::{
+            NamedGroup,
+            crypto::{
+                SupportedKxGroup,
+                aws_lc_rs::kx_group::{X25519, X25519MLKEM768},
+            },
+        };
+
+        use super::*;
+
+        #[test]
+        fn provider_prefers_hybrid_and_never_offers_standalone_ml_kem() {
+            let groups: Vec<_> = crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
+            assert!(groups.contains(&NamedGroup::X25519));
+            for standalone in [
+                NamedGroup::MLKEM512,
+                NamedGroup::MLKEM768,
+                NamedGroup::MLKEM1024,
+            ] {
+                assert!(
+                    !groups.contains(&standalone),
+                    "{standalone:?} has no ECC half"
+                );
+            }
+        }
+
+        /// The server config the relay builds from its TLS config negotiates X25519MLKEM768
+        /// with a client that offers it, and X25519 with a client that offers only X25519.
+        #[tokio::test]
+        async fn relay_tls_negotiates_hybrid_and_falls_back_to_x25519() -> Result {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let dir = std::env::temp_dir().join(format!("iroh-relay-pq-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
+            std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+            let config = Config::from_str(&format!(
+                "[tls]\ncert_mode = \"Manual\"\ncert_dir = {:?}\nmanual_cert_path = {:?}\nmanual_key_path = {:?}\n",
+                dir,
+                dir.join("cert.pem"),
+                dir.join("key.pem"),
+            ))?;
+            let cert_config = load_cert_config(config.tls.as_ref().unwrap()).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+            let relay::CertConfig::Manual { server_config } = cert_config? else {
+                panic!("manual cert mode builds a manual cert config");
+            };
+            let server_config = Arc::new(server_config);
+            let root = cert.cert.der().clone();
+
+            let hybrid = handshake(&server_config, vec![X25519MLKEM768, X25519], &root);
+            assert_eq!(hybrid, NamedGroup::X25519MLKEM768);
+            let classical = handshake(&server_config, vec![X25519], &root);
+            assert_eq!(classical, NamedGroup::X25519);
+            Ok(())
+        }
+
+        /// Runs a TLS 1.3 handshake in memory and returns the negotiated key exchange group.
+        fn handshake(
+            server_config: &Arc<rustls::ServerConfig>,
+            client_groups: Vec<&'static dyn SupportedKxGroup>,
+            root: &CertificateDer<'static>,
+        ) -> NamedGroup {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(root.clone()).unwrap();
+            let provider = rustls::crypto::CryptoProvider {
+                kx_groups: client_groups,
+                ..rustls::crypto::aws_lc_rs::default_provider()
+            };
+            let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let mut client = rustls::Connection::from(
+                rustls::ClientConnection::new(
+                    Arc::new(client_config),
+                    "localhost".try_into().unwrap(),
+                )
+                .unwrap(),
+            );
+            let mut server = rustls::Connection::from(
+                rustls::ServerConnection::new(server_config.clone()).unwrap(),
+            );
+            while client.is_handshaking() || server.is_handshaking() {
+                transfer(&mut client, &mut server);
+                transfer(&mut server, &mut client);
+            }
+            client
+                .negotiated_key_exchange_group()
+                .expect("handshake done")
+                .name()
+        }
+
+        fn transfer(from: &mut rustls::Connection, to: &mut rustls::Connection) {
+            let mut buf = Vec::new();
+            while from.wants_write() {
+                from.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                to.read_tls(&mut rd).unwrap();
+                to.process_new_packets().unwrap();
+            }
+        }
     }
 }
