@@ -59,8 +59,8 @@ type_associated_const_marked_deprecated = { required-update = "minor" }
 type_marked_deprecated = { required-update = "minor" }
 type_method_marked_deprecated = { required-update = "minor"}
 
-# relay-gate prototype (idfon): local noq with the nat traversal gate
+# idfon: noq with the nat traversal gate (iroh#3535) and our proto fixes
 [patch.crates-io]
-noq = { path = "../noq-upstream/noq" }
-noq-proto = { path = "../noq-upstream/noq-proto" }
-noq-udp = { path = "../noq-upstream/noq-udp" }
+noq = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
+noq-proto = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
+noq-udp = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
