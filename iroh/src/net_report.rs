@@ -855,7 +855,9 @@ async fn run_probe_v4(
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    // Seeded with the first report, so the next net report reuses this
+    // connection instead of opening (and dropping) another one.
+    let observer = Watchable::new(Some(report.clone()));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let conn = conn.clone();
@@ -921,7 +923,9 @@ async fn run_probe_v6(
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    // Seeded with the first report, so the next net report reuses this
+    // connection instead of opening (and dropping) another one.
+    let observer = Watchable::new(Some(report.clone()));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let observer = observer.clone();
@@ -1138,12 +1142,22 @@ mod tests {
         let if_state = IfStateDetails::fake();
 
         // Note that the ProbePlan will change with each iteration.
+        let mut qad_v4_conn = None;
         for i in 0..5 {
             let cancel = CancellationToken::new();
             println!("--round {i}");
             let r = client
                 .get_report(if_state.clone(), false, cancel.child_token())
                 .await;
+
+            // The first QAD connection is kept and its report cached, so later
+            // rounds reuse it instead of handshaking with the relay again.
+            assert!(client.qad_conns.current_v4().is_some(), "QAD v4 report cached");
+            let conn_id = client.qad_conns.v4.as_ref().map(|(_, c)| c.conn.stable_id());
+            match qad_v4_conn {
+                None => qad_v4_conn = conn_id,
+                Some(first) => assert_eq!(conn_id, Some(first), "QAD v4 connection reused"),
+            }
 
             assert!(r.has_udp(), "want UDP");
             dbg!(&r);
