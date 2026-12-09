@@ -2627,6 +2627,93 @@ mod tests {
         Ok(())
     }
 
+    /// Binds a direct-only endpoint that accepts [`TEST_ALPN`] and holds every
+    /// connection it accepts.
+    async fn restart_test_endpoint(secret_key: Option<SecretKey>) -> Result<Endpoint> {
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled);
+        if let Some(secret_key) = secret_key {
+            builder = builder.secret_key(secret_key);
+        }
+        let ep = builder.bind().await?;
+        let accepting = ep.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(incoming) = accepting.accept().await {
+                if let Ok(conn) = incoming.await {
+                    held.push(conn);
+                }
+            }
+        });
+        Ok(ep)
+    }
+
+    /// A remote restarts on a new address (same key) while we still hold an idle
+    /// connection to its old one: a phone that slept through the other phone's
+    /// relaunch. Returns (us, our stale connection, the restarted remote, the
+    /// connection it opened to us).
+    async fn remote_restarted_under_stale_connection()
+    -> Result<(Endpoint, Connection, Endpoint, Connection)> {
+        let key = SecretKey::generate();
+        let a = restart_test_endpoint(None).await?;
+        let b1 = restart_test_endpoint(Some(key.clone())).await?;
+        let stale = a.connect(b1.addr(), TEST_ALPN).await?;
+        // Let holepunching settle on a selected path with a measured RTT.
+        time::sleep(Duration::from_secs(1)).await;
+        // Dies without a goodbye: no CONNECTION_CLOSE reaches `a`.
+        b1.inner.abort();
+        let b2 = restart_test_endpoint(Some(key)).await?;
+        // The restarted remote reaches us first, as it did in the call.
+        let incoming = b2.connect(a.addr(), TEST_ALPN).await?;
+        Ok((a, stale, b2, incoming))
+    }
+
+    /// New connections to the restarted remote must not wait for the stale
+    /// connection to time out: their Initials used to go only to the selected
+    /// path, the remote's old address.
+    #[tokio::test]
+    #[traced_test]
+    async fn connect_after_remote_restart_with_stale_connection() -> Result {
+        let (a, _stale, b2, _incoming) = remote_restarted_under_stale_connection().await?;
+        let conn = time::timeout(Duration::from_secs(5), a.connect(b2.addr(), TEST_ALPN))
+            .await
+            .std_context("connecting to the restarted remote timed out")??;
+        assert_eq!(conn.remote_id(), b2.id());
+        Ok(())
+    }
+
+    /// Once the stale connection that held the selected path closes, the paths
+    /// still open must be selected again, though other connections to the remote
+    /// stay open.
+    #[tokio::test]
+    #[traced_test]
+    async fn stale_selected_path_reselected_when_its_connection_closes() -> Result {
+        let (a, stale, b2, _incoming) = remote_restarted_under_stale_connection().await?;
+        let conn = time::timeout(Duration::from_secs(5), a.connect(b2.addr(), TEST_ALPN))
+            .await
+            .std_context("connecting to the restarted remote timed out")??;
+        // Let holepunching on the new connection settle: its path events select
+        // again too, which would hide a missing reselect on close.
+        time::sleep(Duration::from_millis(1500)).await;
+        stale.close(0u32.into(), b"stale");
+        let selected = time::timeout(Duration::from_secs(1), async {
+            loop {
+                if conn.paths().iter().any(|path| path.is_selected()) {
+                    return;
+                }
+                time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            selected.is_ok(),
+            "no path selected after the stale connection closed"
+        );
+        drop(b2);
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn endpoint_two_relay_only_becomes_direct() -> Result {
