@@ -19,7 +19,7 @@ use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
 use rustc_hash::FxHashMap;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
@@ -530,6 +530,22 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+        } else if let Some(selected) = self.state.selected_path.as_ref()
+            && !self
+                .connections
+                .values()
+                .any(|conn| conn.paths.values().any(|path| path == selected))
+        {
+            // The closed connection held the selected path, and no other one has it: it
+            // may be dead (a remote that restarted on a new address), and nothing else
+            // would select again until some path event, so new connections kept sending
+            // their Initials to it. Select again from the paths still open.
+            trace!(
+                ?selected,
+                "connection holding the selected path closed - selecting again"
+            );
+            self.state.selected_path = None;
+            self.select_path();
         }
     }
 
@@ -844,49 +860,54 @@ impl State {
         // though we might not have a relay transport or ip-capable transport set up.
         // So these errors must not be fatal for this actor (or even this operation).
 
-        let targets = if let Some(addr) = self.selected_path.as_ref() {
-            trace!(?addr, "sending datagram to selected path");
+        // The selected path goes first, but every other known path gets the datagram too.
+        // A selected path can be dead while it still looks best: when the remote restarts
+        // on a new address while we hold a connection to its old one (a phone that slept
+        // through the restart), that connection keeps the old path's last RTT until it
+        // times out, and the selector keeps it. Sending a new connection's Initials only
+        // there blocked every new connection to the remote for as long, while its own
+        // connections to us worked (idfon call triage 2026-12-08).
+        let selected = self
+            .selected_path
+            .as_ref()
+            .map(|addr| addr.remote().clone());
+        trace!(
+            ?selected,
+            paths = ?self.paths.addrs().collect::<Vec<_>>(),
+            "sending datagram to the selected path and all known paths",
+        );
+        if selected.is_none() && self.paths.is_empty() {
+            warn!("Cannot send datagrams: No paths to remote endpoint known");
+        }
 
-            // TODO(Frando): We might want to include a local IP here in the future, if we confidently
-            // know that it is the correct one.
-            // See https://github.com/n0-computer/iroh/issues/4280.
-            smallvec![transports::FourTuple::from_remote(addr.remote())]
-        } else {
-            trace!(
-                paths = ?self.paths.addrs().collect::<Vec<_>>(),
-                "sending datagram to all known paths",
-            );
-            if self.paths.is_empty() {
-                warn!("Cannot send datagrams: No paths to remote endpoint known");
+        // TODO(Frando): We might want to include a local IP here in the future, if we confidently
+        // know that it is the correct one.
+        // See https://github.com/n0-computer/iroh/issues/4280.
+        let mut targets: SmallVec<[transports::FourTuple; 8]> = SmallVec::new();
+        if let Some(addr) = &selected {
+            targets.push(transports::FourTuple::from_remote(addr.clone()));
+        }
+        for addr in self.paths.addrs() {
+            if Some(addr) == selected.as_ref() {
+                continue;
             }
-
-            let mut targets = SmallVec::new();
-            for addr in self.paths.addrs() {
-                // We never want to send to our local addresses.
-                // The local address set is updated in the main loop so we can use `peek` here.
-                if let transports::Addr::Ip(sockaddr) = addr
-                    && self
-                        .local_direct_addrs
-                        .peek()
-                        .iter()
-                        .any(|a| a.addr == *sockaddr)
-                {
-                    trace!(%sockaddr, "not sending datagram to our own address");
-
-                // TODO(Frando): We might want to include a local IP here in the future, if we confidently
-                // know that it is the correct one.
-                // See https://github.com/n0-computer/iroh/issues/4280.
-                } else {
-                    targets.push(transports::FourTuple::from_remote(addr.clone()));
-                }
+            // We never want to send to our local addresses.
+            // The local address set is updated in the main loop so we can use `peek` here.
+            if let transports::Addr::Ip(sockaddr) = addr
+                && self
+                    .local_direct_addrs
+                    .peek()
+                    .iter()
+                    .any(|a| a.addr == *sockaddr)
+            {
+                trace!(%sockaddr, "not sending datagram to our own address");
+            } else {
+                targets.push(transports::FourTuple::from_remote(addr.clone()));
             }
-            // This message is received *before* a connection is added.  So we do
-            // not yet have a connection to holepunch.  Instead we trigger
-            // holepunching when AddConnection is received.
-            targets
-        };
-
-        let mut targets = targets;
+        }
+        // This message is received *before* a connection is added.  So we do
+        // not yet have a connection to holepunch.  Instead we trigger
+        // holepunching when AddConnection is received.
         if self.relay_only {
             // Never send from our IP addresses to the remote's while relay-only.
             targets.retain(|target: &mut transports::FourTuple| target.is_relay());
@@ -1628,6 +1649,8 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
+    use smallvec::smallvec;
+
     use super::*;
 
     #[tokio::test]
