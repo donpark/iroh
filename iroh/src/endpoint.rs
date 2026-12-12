@@ -2714,6 +2714,128 @@ mod tests {
         Ok(())
     }
 
+    /// Selects the lowest-RTT IP path of one address family.
+    #[derive(Debug)]
+    struct PreferFamily {
+        ipv6: bool,
+    }
+
+    impl crate::socket::remote_map::PathSelector for PreferFamily {
+        fn select(
+            &self,
+            ctx: &crate::socket::remote_map::PathSelectionContext<'_>,
+        ) -> crate::socket::remote_map::PathSelection {
+            let mut selection = crate::socket::remote_map::PathSelection::none();
+            let best = ctx
+                .paths()
+                .filter(|path| {
+                    matches!(
+                        path.network_path(),
+                        crate::socket::transports::FourTuple::Ip { remote, .. }
+                            if remote.is_ipv6() == self.ipv6
+                    )
+                })
+                .filter_map(|path| Some((path.stats()?.rtt, path)))
+                .min_by_key(|(rtt, _path)| *rtt);
+            if let Some((_rtt, path)) = best {
+                selection.set(&path);
+            }
+            selection
+        }
+    }
+
+    /// Binds a direct-only endpoint on IPv4 and IPv6 loopback that selects paths of
+    /// one family, and returns it with the connections it accepts.
+    async fn family_endpoint(
+        ipv6: bool,
+    ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<Connection>)> {
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0")?
+            .bind_addr("[::1]:0")?;
+        builder.path_selector = Arc::new(PreferFamily { ipv6 });
+        let ep = builder.bind().await?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let accepting = ep.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accepting.accept().await {
+                if let Ok(conn) = incoming.await
+                    && tx.send(conn).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok((ep, rx))
+    }
+
+    /// When the two ends select different paths, each end's accepted connection
+    /// must still select the path its dialer kept, and send on it: it had no
+    /// selected path, and every path was a backup path, which noq sends on all at
+    /// once (2026-12-11: two phones on one LAN, each with several IPv6 addresses).
+    #[tokio::test]
+    #[traced_test]
+    async fn accepted_connection_selects_the_dialers_path() -> Result {
+        let (v6, mut v6_accepted) = family_endpoint(true).await?;
+        let (v4, mut v4_accepted) = family_endpoint(false).await?;
+        let addr_on = |ep: &Endpoint, ipv6: bool| {
+            let ip = ep
+                .bound_sockets()
+                .into_iter()
+                .find(|addr| addr.is_ipv6() == ipv6)
+                .expect("bound on both families");
+            EndpointAddr::new(ep.id()).with_ip_addr(ip)
+        };
+        // Each end dials the other on the family it selects, so each holds a client
+        // connection on its own selection and accepts one on the other's.
+        let _v4_dialed = v4.connect(addr_on(&v6, false), TEST_ALPN).await?;
+        let _v6_dialed = v6.connect(addr_on(&v4, true), TEST_ALPN).await?;
+        let wait = Duration::from_secs(5);
+        let accepted_by_v6 = time::timeout(wait, v6_accepted.recv())
+            .await
+            .anyerr()?
+            .expect("v6 accepts");
+        let accepted_by_v4 = time::timeout(wait, v4_accepted.recv())
+            .await
+            .anyerr()?
+            .expect("v4 accepts");
+        // Let holepunching settle: a dialer closes the IP paths it did not select.
+        time::sleep(Duration::from_secs(2)).await;
+
+        for (conn, dialer_ipv6) in [(&accepted_by_v6, false), (&accepted_by_v4, true)] {
+            let selected = time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(path) = conn.paths().iter().find(|path| path.is_selected()) {
+                        return (path.id(), path.remote_addr().clone());
+                    }
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .std_context("the accepted connection has no selected path")?;
+            let (selected_id, remote) = selected;
+            assert!(
+                matches!(remote, TransportAddr::Ip(addr) if addr.is_ipv6() == dialer_ipv6),
+                "selected {remote:?}, not the dialer's path"
+            );
+            for path in conn.paths().iter() {
+                let expected = if path.id() == selected_id {
+                    noq::PathStatus::Available
+                } else {
+                    noq::PathStatus::Backup
+                };
+                assert_eq!(
+                    conn.local_path_status(path.id()),
+                    Some(expected),
+                    "status of {:?}",
+                    path.remote_addr()
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn endpoint_two_relay_only_becomes_direct() -> Result {

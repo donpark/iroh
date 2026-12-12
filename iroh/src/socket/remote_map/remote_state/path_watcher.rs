@@ -220,25 +220,28 @@ impl PathStateSender {
         }
     }
 
-    /// Updates the selected transmission path.
-    pub(super) fn record_selected(&self, network_path: &transports::FourTuple) {
-        let remote_addr: TransportAddr = network_path.remote().into();
-        let local_addr = network_path.local();
+    /// Updates the selected transmission path; `None` clears it.
+    pub(super) fn record_selected(&self, network_path: Option<&transports::FourTuple>) {
         let event = {
             let mut state = self.shared.state.lock().expect("poisoned");
-            let selected_path_id = state
-                .list
-                .iter()
-                .find(|p| p.remote_addr == remote_addr && p.local_addr == local_addr)
-                .map(|p| p.handle.id());
+            let selected = network_path.and_then(|network_path| {
+                let remote_addr: TransportAddr = network_path.remote().into();
+                let local_addr = network_path.local();
+                state
+                    .list
+                    .iter()
+                    .find(|p| p.remote_addr == remote_addr && p.local_addr == local_addr)
+                    .map(|p| (p.handle.id(), remote_addr, local_addr))
+            });
+            let selected_path_id = selected.as_ref().map(|(id, _, _)| *id);
             if selected_path_id == state.selected {
                 return;
             }
             state.selected = selected_path_id;
-            selected_path_id.map(|path_id| PathEvent::Selected {
-                id: path_id,
-                remote_addr: remote_addr.clone(),
-                local_addr: local_addr.clone(),
+            selected.map(|(id, remote_addr, local_addr)| PathEvent::Selected {
+                id,
+                remote_addr,
+                local_addr,
             })
         };
         // Notify even if the selection was cleared, which emits no event.

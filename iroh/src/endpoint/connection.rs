@@ -1233,6 +1233,12 @@ impl Connection<HandshakeCompleted> {
         self.data.paths.get(&self.inner)
     }
 
+    /// Our status of path `path_id`, or `None` once it closed.
+    #[cfg(test)]
+    pub(crate) fn local_path_status(&self, path_id: PathId) -> Option<noq::PathStatus> {
+        self.inner.path(path_id)?.status().ok()
+    }
+
     /// Returns a stream of [`PathList`] snapshots for this connection.
     ///
     /// Yields a snapshot taken at creation, then a fresh one whenever

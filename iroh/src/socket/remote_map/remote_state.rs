@@ -737,9 +737,12 @@ impl RemoteStateActor {
     ///
     /// Iterates over all connections and applies the selected path as follows:
     /// - Closes non-selected IP paths (but keeps one IP path open still)
-    /// - Sets all non-selected paths to [`PathStatus::Backup`]
     /// - Opens the selected path if it does not exist on the connection
-    /// - Sets the selected path to [`PathStatus::Available`]
+    /// - Sets the connection's data path to [`PathStatus::Available`], all other paths
+    ///   to [`PathStatus::Backup`], and records it as the connection's selected path
+    ///
+    /// The data path is the selected path if the connection has it, else the
+    /// connection's best open path ([`ConnectionState::data_path`]).
     fn apply_selected_path(&mut self) {
         let Some(selected) = self.state.selected_path.clone() else {
             // We can't open the selected path on all paths if we don't have one yet.  And
@@ -757,6 +760,7 @@ impl RemoteStateActor {
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
 
+            let data_path = conn_state.data_path(&conn, &selected);
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
                 let Some(path) = conn.path(*path_id) else {
                     continue;
@@ -788,13 +792,19 @@ impl RemoteStateActor {
                     continue;
                 }
 
-                // Set path status: The selected path becomes Available, all other paths
+                // Set path status: The data path becomes Available, all other paths
                 // become Backup.
-                self.state.set_path_status(*conn_id, &path, path_fourtuple);
+                let status = if data_path.as_ref() == Some(path_fourtuple) {
+                    PathStatus::Available
+                } else {
+                    PathStatus::Backup
+                };
+                self.state
+                    .set_path_status(*conn_id, &path, path_fourtuple, status);
             }
 
-            // Record the new selected path in the path watcher.
-            conn_state.path_state.record_selected(&selected);
+            // Record the data path as the connection's selected path in the path watcher.
+            conn_state.path_state.record_selected(data_path.as_ref());
         }
     }
 
@@ -1089,7 +1099,8 @@ impl State {
             debug!(?e, "failed to set relay path idle timeout");
         }
 
-        self.set_path_status(conn_id, path, &network_path);
+        let status = self.path_status_for_addr(&network_path);
+        self.set_path_status(conn_id, path, &network_path, status);
         self.paths
             .insert_open_path(network_path.remote(), Source::Connection);
         Some(network_path)
@@ -1100,8 +1111,8 @@ impl State {
         conn_id: ConnId,
         path: &noq::Path,
         network_path: &transports::FourTuple,
+        status: PathStatus,
     ) {
-        let status = self.path_status_for_addr(network_path);
         match path.set_status(status) {
             Err(error) => warn!(?error, ?network_path, ?status, "set_status failed"),
             Ok(prev_status) if prev_status != status => {
@@ -1362,6 +1373,37 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
+    /// The path this connection carries data on: `selected` if the connection has
+    /// it, else its best open path, direct before relay, then the lowest RTT.
+    ///
+    /// The selected path is chosen across every connection to the remote, and only
+    /// the client opens paths, so a connection can lack it: on a server the client
+    /// keeps the path *it* selected, and the two ends' selections differ when their
+    /// candidates measure alike (several IPv6 addresses on one LAN). Without this
+    /// fallback such a connection had no selected path (so readers of
+    /// [`Path::is_selected`] went blind) and every path was
+    /// [`PathStatus::Backup`], which noq sends on all at once, the relay path
+    /// included. A client never keeps more than one IP path open, so on a server
+    /// the best open path is the client's.
+    ///
+    /// WARNING: Regression Zone. Without it a phone's call stats froze and its
+    /// media rode every path for the first 18 s of a real call (idfon, 2026-12-11).
+    /// Check: `accepted_connection_selects_the_dialers_path`.
+    fn data_path(
+        &self,
+        conn: &noq::Connection,
+        selected: &transports::FourTuple,
+    ) -> Option<transports::FourTuple> {
+        if self.paths.values().any(|path| path == selected) {
+            return Some(selected.clone());
+        }
+        self.paths
+            .iter()
+            .filter_map(|(path_id, path)| Some((path, conn.path_stats(*path_id)?.rtt)))
+            .min_by_key(|(path, rtt)| (!path.is_ip(), *rtt))
+            .map(|(path, _rtt)| path.clone())
+    }
+
     /// Tracks an open path for the connection.
     fn add_open_path(
         &mut self,
