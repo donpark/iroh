@@ -18,7 +18,7 @@ use n0_future::{
 use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -391,6 +391,8 @@ impl RemoteStateActor {
                 let info = RemoteInfo {
                     endpoint_id: self.state.endpoint_id,
                     addrs,
+                    #[cfg(test)]
+                    selected_path: self.state.selected_path.clone(),
                 };
                 tx.send(info).ok();
             }
@@ -435,6 +437,7 @@ impl RemoteStateActor {
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
                 paths: Default::default(),
+                remote_backup: Default::default(),
                 has_been_direct: false,
             })
             .into_mut();
@@ -690,8 +693,18 @@ impl RemoteStateActor {
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
             }
-            NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
-                // Nothing to do for these events.
+            NoqPathEvent::RemoteStatus { id, status, .. } => {
+                let changed = match status {
+                    PathStatus::Backup => conn_state.remote_backup.insert(id),
+                    PathStatus::Available => conn_state.remote_backup.remove(&id),
+                };
+                // A server follows the client's choice of data path.
+                if changed && conn.side().is_server() {
+                    self.apply_selected_path();
+                }
+            }
+            NoqPathEvent::ObservedAddr { .. } => {
+                // Nothing to do for this event.
             }
             _ => {
                 // We expect to keep noq and iroh in sync in all test setups, but in production it's totally possible
@@ -771,9 +784,11 @@ impl RemoteStateActor {
                 // Relay and custom paths are kept open. Only the client closes paths,
                 // to avoid the client and server independently closing different paths
                 // and racing to abandon the last one.
+                // A connection without the selected path keeps its data path, so it is
+                // never left without a direct path while the selected one opens.
                 if conn.side().is_client()
                     && path_fourtuple.is_ip()
-                    && path_fourtuple != &selected
+                    && data_path.as_ref() != Some(path_fourtuple)
                     && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
@@ -1366,6 +1381,11 @@ struct ConnectionState {
     /// event. The noq established event is only emitted once at least one datagram is
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::FourTuple>,
+    /// The paths the remote marked [`PathStatus::Backup`], from its PATH_STATUS frames.
+    ///
+    /// A client sends its status of each path it opens, so on a server this says which
+    /// paths the client is not sending on.
+    remote_backup: FxHashSet<PathId>,
     /// Whether this connection has ever had a direct path.
     ///
     /// Used for recording metrics.
@@ -1373,18 +1393,24 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
-    /// The path this connection carries data on: `selected` if the connection has
-    /// it, else its best open path, direct before relay, then the lowest RTT.
+    /// The path this connection carries data on.
+    ///
+    /// The candidates are its open paths; on a server, those the client did not mark
+    /// [`PathStatus::Backup`], if it left any. Of those: `selected` if it is one, else
+    /// the best, direct before relay, then the lowest RTT.
     ///
     /// The selected path is chosen across every connection to the remote, and only
     /// the client opens paths, so a connection can lack it: on a server the client
     /// keeps the path *it* selected, and the two ends' selections differ when their
     /// candidates measure alike (several IPv6 addresses on one LAN). Without this
-    /// fallback such a connection had no selected path (so readers of
-    /// [`Path::is_selected`] went blind) and every path was
-    /// [`PathStatus::Backup`], which noq sends on all at once, the relay path
-    /// included. A client never keeps more than one IP path open, so on a server
-    /// the best open path is the client's.
+    /// such a connection had no selected path (so readers of [`Path::is_selected`]
+    /// went blind) and every path was [`PathStatus::Backup`], which noq sends on all
+    /// at once, the relay path included.
+    ///
+    /// On a server the client's marks rule: a client sends its status of each path
+    /// it opens, and marks Backup the probes it opens while holepunching. Without
+    /// them, a probe that matched this end's selection took the data for the round
+    /// trip before the client closed it, on every holepunch round.
     ///
     /// WARNING: Regression Zone. Without it a phone's call stats froze and its
     /// media rode every path for the first 18 s of a real call (idfon, 2026-12-11).
@@ -1394,13 +1420,24 @@ impl ConnectionState {
         conn: &noq::Connection,
         selected: &transports::FourTuple,
     ) -> Option<transports::FourTuple> {
-        if self.paths.values().any(|path| path == selected) {
+        // A path noq abandoned is gone before its event reaches us.
+        let mut candidates: Vec<(PathId, &transports::FourTuple)> = self
+            .paths
+            .iter()
+            .filter(|(path_id, _path)| conn.path(**path_id).is_some())
+            .map(|(path_id, path)| (*path_id, path))
+            .collect();
+        let client_uses = |path_id: &PathId| !self.remote_backup.contains(path_id);
+        if conn.side().is_server() && candidates.iter().any(|(path_id, _)| client_uses(path_id)) {
+            candidates.retain(|(path_id, _)| client_uses(path_id));
+        }
+        if candidates.iter().any(|(_, path)| *path == selected) {
             return Some(selected.clone());
         }
-        self.paths
-            .iter()
-            .filter_map(|(path_id, path)| Some((path, conn.path_stats(*path_id)?.rtt)))
-            .min_by_key(|(path, rtt)| (!path.is_ip(), *rtt))
+        candidates
+            .into_iter()
+            .filter_map(|(path_id, path)| Some((path, conn.path_stats(path_id)?.rtt)))
+            .min_by_key(|(path, rtt)| (path.is_relay(), *rtt))
             .map(|(path, _rtt)| path.clone())
     }
 
@@ -1436,6 +1473,7 @@ impl ConnectionState {
         path_id: &PathId,
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
+        self.remote_backup.remove(path_id);
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)

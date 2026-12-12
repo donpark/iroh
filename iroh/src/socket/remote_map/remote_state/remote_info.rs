@@ -11,6 +11,9 @@ use iroh_base::{EndpointId, TransportAddr};
 pub struct RemoteInfo {
     pub(super) endpoint_id: EndpointId,
     pub(super) addrs: Vec<TransportAddrInfo>,
+    /// The path selected across all connections to the remote, for tests.
+    #[cfg(test)]
+    pub(crate) selected_path: Option<crate::socket::transports::FourTuple>,
 }
 
 impl RemoteInfo {
