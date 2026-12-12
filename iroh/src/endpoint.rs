@@ -2685,7 +2685,8 @@ mod tests {
 
     /// Once the stale connection that held the selected path closes, the paths
     /// still open must be selected again, though other connections to the remote
-    /// stay open.
+    /// stay open. Checked on the remote's selection, not `is_selected`: a
+    /// connection lacking the selection selects its own best path anyway.
     #[tokio::test]
     #[traced_test]
     async fn stale_selected_path_reselected_when_its_connection_closes() -> Result {
@@ -2699,8 +2700,19 @@ mod tests {
         stale.close(0u32.into(), b"stale");
         let selected = time::timeout(Duration::from_secs(1), async {
             loop {
-                if conn.paths().iter().any(|path| path.is_selected()) {
-                    return;
+                let selected = a
+                    .remote_info(b2.id())
+                    .await
+                    .and_then(|info| info.selected_path);
+                if let Some(selected) = selected {
+                    let remote: TransportAddr = selected.remote().into();
+                    if conn
+                        .paths()
+                        .iter()
+                        .any(|path| *path.remote_addr() == remote)
+                    {
+                        return;
+                    }
                 }
                 time::sleep(Duration::from_millis(50)).await;
             }
@@ -2708,7 +2720,7 @@ mod tests {
         .await;
         assert!(
             selected.is_ok(),
-            "no path selected after the stale connection closed"
+            "the selected path is not one of the open connection's after the stale one closed"
         );
         drop(b2);
         Ok(())
@@ -2787,8 +2799,10 @@ mod tests {
                 .expect("bound on both families");
             EndpointAddr::new(ep.id()).with_ip_addr(ip)
         };
-        // Each end dials the other on the family it selects, so each holds a client
-        // connection on its own selection and accepts one on the other's.
+        // Each end dials the other, so each holds a client connection, where it keeps
+        // the family it selects, and accepts one, where the dialer keeps the other.
+        // Initials go to every known address, so a dial may start on either family;
+        // holepunching opens the other.
         let _v4_dialed = v4.connect(addr_on(&v6, false), TEST_ALPN).await?;
         let _v6_dialed = v6.connect(addr_on(&v4, true), TEST_ALPN).await?;
         let wait = Duration::from_secs(5);
@@ -2833,6 +2847,8 @@ mod tests {
                 );
             }
         }
+        v6.close().await;
+        v4.close().await;
         Ok(())
     }
 
