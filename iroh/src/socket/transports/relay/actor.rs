@@ -87,6 +87,15 @@ const SEND_DATAGRAM_BATCH_SIZE: usize = 20;
 /// handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Whether a network change while disconnected makes the relay be dialed at once.
+///
+/// Without this the actor waits out the backoff that grew while there was no network, up
+/// to 16 s and jitter, and the endpoint can't be reached over the relay until then
+/// (<https://github.com/n0-computer/iroh/issues/4690>).
+///
+/// Only on Android for now: the other platforms take it with their next release.
+const REDIAL_ON_NETWORK_CHANGE: bool = cfg!(any(test, target_os = "android"));
+
 /// Time after which the [`ActiveRelayActor`] will drop undeliverable datagrams.
 ///
 /// When the [`ActiveRelayActor`] is not connected it can not deliver datagrams.  However it
@@ -157,6 +166,8 @@ struct ActiveRelayActor {
     /// last datagram sent to the relay, received datagrams will trigger QUIC ACKs which is
     /// sufficient to keep active connections open.
     inactive_timeout: Pin<Box<time::Sleep>>,
+    /// The network changed while disconnected: what was tried before says nothing any more.
+    network_changed: bool,
     /// Token indicating the [`ActiveRelayActor`] should stop.
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
@@ -289,6 +300,7 @@ impl ActiveRelayActor {
             relay_client_builder,
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
+            network_changed: false,
             stop_token,
             metrics,
             my_relay,
@@ -343,6 +355,9 @@ impl ActiveRelayActor {
                 &self.url,
                 RelayConnectionState::Disconnected { last_failure },
             );
+            if std::mem::take(&mut self.network_changed) {
+                backoff = Self::build_backoff();
+            }
             if !was_established {
                 // If dialing failed, or if the relay connection failed before we received a pong,
                 // we wait an exponentially increasing time until we attempt to reconnect again.
@@ -354,6 +369,10 @@ impl ActiveRelayActor {
                 if !self.sleep_backoff(delay).await {
                     break;
                 }
+                if std::mem::take(&mut self.network_changed) {
+                    debug!("network change: retry now");
+                    backoff = Self::build_backoff();
+                }
             } else {
                 // If the relay connection remained established long enough so that we received a pong
                 // from the relay server, we reset the backoff and attempt to reconnect immediately.
@@ -363,7 +382,8 @@ impl ActiveRelayActor {
         debug!("exiting");
     }
 
-    /// Waits out a reconnect backoff delay while still answering priority messages.
+    /// Waits out a reconnect backoff delay, or until the network changes, while still
+    /// answering priority messages.
     ///
     /// Other active relays may query [`ActiveRelayPrioMessage::HasEndpointRoute`] on this
     /// relay while it is backing off, e.g. when [`RelayActor`] is looking for an existing
@@ -402,6 +422,9 @@ impl ActiveRelayActor {
                         return false;
                     };
                     self.handle_msg_while_disconnected(msg);
+                    if self.network_changed {
+                        return true;
+                    }
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
@@ -418,7 +441,9 @@ impl ActiveRelayActor {
             ActiveRelayMessage::SetHomeRelay(is_home) => {
                 self.set_home_relay(is_home);
             }
-            ActiveRelayMessage::CheckConnection { .. } => {}
+            ActiveRelayMessage::CheckConnection { .. } => {
+                self.network_changed = REDIAL_ON_NETWORK_CHANGE;
+            }
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(None).ok();
@@ -537,7 +562,13 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         break None;
                     };
+                    let changed_before = std::mem::take(&mut self.network_changed);
                     self.handle_msg_while_disconnected(msg);
+                    if self.network_changed {
+                        // This dial started on the network that is gone.
+                        dialing_fut.set(self.dial_relay());
+                    }
+                    self.network_changed |= changed_before;
                 }
                 _ = send_datagram_flush.tick() => {
                     self.reset_inactive_timeout();
@@ -2091,6 +2122,59 @@ mod tests {
         }
 
         send_recv_echo(hello, &datagram_send_tx, &mut datagram_recv_rx).await
+    }
+
+    /// Back from a time without a network, the relay is dialed at once: neither a backoff
+    /// that grew meanwhile nor a dial that got stuck on the old network is waited out.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn network_change_redials_at_once() -> Result {
+        // Takes connections and drops them, so every dial fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("https://{}", listener.local_addr()?);
+        let (datagram_recv_tx, _datagram_recv_rx) = mpsc::channel(16);
+        let (_send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
+        let (_prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
+        let (inbox_tx, inbox_rx) = mpsc::channel(16);
+        let _task = start_active_relay_actor(
+            SecretKey::from_bytes(&[1u8; 32]),
+            CancellationToken::new(),
+            url.parse().unwrap(),
+            prio_inbox_rx,
+            inbox_rx,
+            send_datagram_rx,
+            datagram_recv_tx,
+            Default::default(),
+            info_span!("actor-under-test"),
+        );
+        inbox_tx
+            .send(ActiveRelayMessage::SetHomeRelay(true))
+            .await
+            .std_context("actor alive")?;
+        // On the paused clock, until a wait is over 8 s.
+        let mut last = tokio::time::Instant::now();
+        while last.elapsed() < Duration::from_secs(8) {
+            last = tokio::time::Instant::now();
+            drop(listener.accept().await?);
+        }
+        // That accept ended the long wait; the next one has begun and is as long.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::resume();
+
+        let network_change = || ActiveRelayMessage::CheckConnection { local_ips: vec![] };
+        let mut held = Vec::new();
+        for case in ["a backoff", "a stuck dial"] {
+            inbox_tx
+                .send(network_change())
+                .await
+                .std_context("actor alive")?;
+            // Held and never answered: the first one is the second case's stuck dial.
+            let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("{case} was waited out"))?;
+            held.push(accepted);
+        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
