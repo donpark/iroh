@@ -87,15 +87,6 @@ const SEND_DATAGRAM_BATCH_SIZE: usize = 20;
 /// handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Whether a network change while disconnected makes the relay be dialed at once.
-///
-/// Without this the actor waits out the backoff that grew while there was no network, up
-/// to 16 s and jitter, and the endpoint can't be reached over the relay until then
-/// (<https://github.com/n0-computer/iroh/issues/4690>).
-///
-/// Only on Android for now: the other platforms take it with their next release.
-const REDIAL_ON_NETWORK_CHANGE: bool = cfg!(any(test, target_os = "android"));
-
 /// Time after which the [`ActiveRelayActor`] will drop undeliverable datagrams.
 ///
 /// When the [`ActiveRelayActor`] is not connected it can not deliver datagrams.  However it
@@ -442,7 +433,11 @@ impl ActiveRelayActor {
                 self.set_home_relay(is_home);
             }
             ActiveRelayMessage::CheckConnection { .. } => {
-                self.network_changed = REDIAL_ON_NETWORK_CHANGE;
+                // Dial at once, instead of waiting out the backoff that grew while there
+                // was no network, up to 16 s and jitter. The endpoint can't be reached
+                // over the relay until then
+                // (https://github.com/n0-computer/iroh/issues/4690).
+                self.network_changed = true;
             }
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
